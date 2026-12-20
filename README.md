@@ -28,17 +28,19 @@
 
 ## 安装
 
-### 方式一：从 Git 仓库装（推荐）
+### 装法说明
 
-Gopeed 2.0 的扩展页支持填仓库地址安装。填：
+Gopeed 2.0 的扩展安装只有两条路（不是随便丢个 zip 就行）：
 
-```
-https://github.com/AWA650-creator/gopeed-extension-pixiv
-```
+1. **填 Git 仓库地址**（桌面端、手机端都行）—— 用这个：
 
-### 方式二：本地文件 / 文件夹
+   ```
+   https://github.com/AWA650-creator/gopeed-extension-pixiv
+   ```
 
-把本仓库整个文件夹（或打包成 zip）装进「设置 → 扩展 → 安装扩展」。确保根目录下同时有 `manifest.json` 和 `index.js`（本仓库的入口就是根目录的 `index.js`，没有 `dist/`）。
+2. **开发模式指定本地目录**（桌面端才有，`devMode` 时传 Gopeed 所在机器上的绝对路径）
+
+老版本 Gopeed 1.x 才支持「从本地文件/文件夹安装」，2.0 已经改成上面的方式。本仓库根目录同时有 `manifest.json` 和 `index.js`（入口就是根目录 `index.js`，没有 `dist/`、不需要构建），所以按第 1 条填仓库地址就能装上。
 
 ## 设置说明
 
