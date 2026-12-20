@@ -1,0 +1,51 @@
+{
+  "name": "pixiv-downloader",
+  "author": "AWA650-creator",
+  "title": "Pixiv 原图下载（Cookie 增强版）",
+  "description": "解析 pixiv 作品页链接，批量下载全部原图；支持填入 Cookie 下载 R-18 等登录可见作品，并在扩展日志里输出每一步解析情况。",
+  "icon": "icons/pixiv.png",
+  "version": "2.0.0",
+  "homepage": "https://github.com/AWA650-creator/gopeed-extension-pixiv",
+  "repository": {
+    "url": "https://github.com/AWA650-creator/gopeed-extension-pixiv"
+  },
+  "scripts": [
+    {
+      "event": "onResolve",
+      "match": {
+        "urls": [
+          "*://*.pixiv.net/*artworks/*",
+          "*://pixiv.net/*artworks/*",
+          "*://*.pixiv.net/i/*",
+          "*://pixiv.net/i/*",
+          "*://*.pixiv.net/member_illust.php",
+          "*://pixiv.net/member_illust.php"
+        ]
+      },
+      "entry": "index.js"
+    }
+  ],
+  "settings": [
+    {
+      "name": "cookie",
+      "title": "Cookie（可选，用于 R-18 / 登录可见作品）",
+      "description": "登录 pixiv 后，从浏览器开发者工具里复制请求头里的整行 cookie，直接粘贴到这里即可，例如 PHPSESSID=xxxx; device_token=yyyy。留空则只能下载公开作品。",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "name": "userAgent",
+      "title": "User-Agent（可选）",
+      "description": "留空使用内置的 Chrome UA。若 pixiv 频繁拒绝请求，可以换成你自己浏览器的 UA。",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "name": "withTitle",
+      "title": "文件名带上作品标题",
+      "description": "开启后文件名为 作品ID_p页数_标题.扩展名；关闭则为 作品ID_p页数.扩展名。",
+      "type": "boolean",
+      "value": true
+    }
+  ]
+}
