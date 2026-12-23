@@ -1,0 +1,416 @@
+/**
+ * v2.1.0 本地自测（不依赖 Gopeed，用 Node 直接跑 index.js）
+ *   1) 校验 manifest 的 match 规则能命中 作品/用户/收藏/发现/备份 各类链接
+ *   2) 用假的 pixiv 接口响应，跑通 单作品 / 收藏夹 / 作者 / 发现 / 备份 / 恢复 / 去重
+ *
+ * 运行：node test/run-tests.js
+ */
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const ROOT = path.join(__dirname, '..');
+const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
+const source = fs.readFileSync(path.join(ROOT, 'index.js'), 'utf8');
+
+let pass = 0;
+let fail = 0;
+function check(name, ok, detail) {
+  if (ok) {
+    pass++;
+    console.log('  ok   ' + name);
+  } else {
+    fail++;
+    console.log('  FAIL ' + name + (detail === undefined ? '' : ' -> ' + detail));
+  }
+}
+
+/* ---------- 1. 复刻 Gopeed v2.0.0 pkg/util/matcher.go ---------- */
+function parsePattern(pattern) {
+  let scheme = '';
+  let rest = pattern;
+  const parts = pattern.split('://');
+  if (parts.length === 2) {
+    scheme = parts[0];
+    rest = parts[1];
+  }
+  const idx = rest.indexOf('/');
+  if (idx < 0) return { scheme, host: rest, path: '/' };
+  return { scheme, host: rest.slice(0, idx), path: rest.slice(idx) };
+}
+function matchHost(pattern, host) {
+  if (pattern === '*') return true;
+  if (pattern.indexOf('*.') === 0) return host.endsWith(pattern.slice(1));
+  return pattern === host;
+}
+function matchPath(pattern, p) {
+  if (pattern === '*') return true;
+  if (!pattern.endsWith('*') && !pattern.endsWith('/')) pattern += '/';
+  if (!p.endsWith('/')) p += '/';
+  if (pattern.indexOf('*') >= 0) {
+    return new RegExp('^' + pattern.replace(/\*/g, '.*') + '$').test(p);
+  }
+  return pattern === p;
+}
+function gopeedMatch(pattern, urlStr) {
+  const u = new URL(urlStr);
+  const { scheme, host, path: p } = parsePattern(pattern);
+  if (scheme !== '*' && scheme !== u.protocol.replace(':', '')) return false;
+  if (!matchHost(host, u.hostname)) return false;
+  return matchPath(p, u.pathname);
+}
+const URLS = manifest.scripts[0].match.urls;
+function anyMatch(urlStr) {
+  return URLS.some((p) => gopeedMatch(p, u2(urlStr)));
+}
+function u2(s) {
+  return s;
+}
+
+console.log('\n[1] manifest 链接匹配');
+[
+  ['https://www.pixiv.net/artworks/149053843', true],
+  ['https://www.pixiv.net/en/artworks/149053843', true],
+  ['https://www.pixiv.net/i/149053843', true],
+  ['https://www.pixiv.net/member_illust.php?mode=medium&illust_id=149053843', true],
+  ['https://www.pixiv.net/users/12345678', true],
+  ['https://www.pixiv.net/users/12345678/bookmarks/artworks', true],
+  ['https://www.pixiv.net/discovery', true],
+  ['https://www.pixiv.net/discovery?mode=all', true],
+  ['https://www.pixiv.net/pixiv-dl/backup', true],
+  ['https://www.pixiv.net/member.php?id=12345678', true],
+  ['https://www.pixiv.net/', false],
+  ['https://example.com/users/123', false],
+  ['https://www.pixiv.net/novel/show.php?id=1', false],
+].forEach(([url, want]) => check(url, anyMatch(url) === want, 'want ' + want));
+
+/* ---------- 2. 跑 index.js ---------- */
+function makeStorage(initial) {
+  const data = Object.assign({}, initial || {});
+  return {
+    data,
+    async get(k) {
+      return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null;
+    },
+    async set(k, v) {
+      data[k] = v;
+    },
+    async remove(k) {
+      delete data[k];
+    },
+    async keys() {
+      return Object.keys(data);
+    },
+    async clear() {
+      Object.keys(data).forEach((k) => delete data[k]);
+    },
+  };
+}
+
+function runResolve({ url, settings, fetchImpl, storage, onBlob }) {
+  return new Promise((resolve) => {
+    const logs = [];
+    const blobs = [];
+    const sandbox = {
+      gopeed: {
+        settings: Object.assign({}, settings || {}),
+        logger: {
+          info: (m) => logs.push('INFO ' + m),
+          warn: (m) => logs.push('WARN ' + m),
+          error: (m) => logs.push('ERROR ' + m),
+        },
+        storage: storage || makeStorage(),
+        events: {
+          onResolve: (fn) => {
+            sandbox.__handler = fn;
+          },
+        },
+        runtime: {
+          blob: {
+            async createObjectURL(blob, opts) {
+              const text = await blob.text();
+              blobs.push({ text, opts });
+              if (onBlob) onBlob(text);
+              return 'blob:gopeed-test/' + blobs.length;
+            },
+          },
+        },
+      },
+      fetch: fetchImpl,
+      console,
+      Blob,
+      TextEncoder,
+      Date,
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(source, sandbox);
+    const ctx = { req: { url } };
+    sandbox.__handler(ctx)
+      .then(() => resolve({ ok: true, ctx, logs, blobs, storage: sandbox.gopeed.storage }))
+      .catch((err) => resolve({ ok: false, error: err, logs, blobs, storage: sandbox.gopeed.storage }));
+  });
+}
+
+function jsonResponse(obj, status = 200) {
+  return Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    text: () => Promise.resolve(JSON.stringify(obj)),
+  });
+}
+function textResponse(body, status = 200) {
+  return Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    text: () => Promise.resolve(body),
+  });
+}
+function pagesFor(id, n, ext = 'png') {
+  const arr = [];
+  for (let i = 0; i < n; i++) {
+    arr.push({ urls: { original: `https://i.pximg.net/img-original/img/2026/01/01/00/00/00/${id}_p${i}.${ext}` } });
+  }
+  return { error: false, body: arr };
+}
+function metaFor(id, title) {
+  return { error: false, body: { illustTitle: title, illustType: 0 } };
+}
+
+/** 一个按 URL 关键字分发的假 fetch */
+function router(rules, fallback) {
+  return function (target, opts) {
+    for (const [needle, resp] of rules) {
+      if (target.indexOf(needle) >= 0) return typeof resp === 'function' ? resp(target, opts) : resp;
+    }
+    if (fallback) return typeof fallback === 'function' ? fallback(target, opts) : fallback;
+    return textResponse('<html>404</html>', 404);
+  };
+}
+
+(async () => {
+  console.log('\n[2] 单个作品：文件夹按 标题_ID 命名');
+  {
+    const r = await runResolve({
+      url: 'https://www.pixiv.net/artworks/149053843',
+      settings: {},
+      fetchImpl: router([
+        ['/pages', jsonResponse(pagesFor('149053843', 2))],
+        ['/ajax/illust/149053843', jsonResponse(metaFor('149053843', '测试/标题:第一话'))],
+      ]),
+    });
+    check('解析成功', r.ok, r.error && r.error.message);
+    check('文件夹名 = 标题_ID', r.ok && r.ctx.res.name === '测试_标题_第一话_149053843', r.ok && r.ctx.res.name);
+    check('内部文件名与 v2.0.0 一致', r.ok && r.ctx.res.files[0].name === '149053843_p1_测试_标题_第一话.png', r.ok && r.ctx.res.files[0].name);
+    check('图片带 referer、不带 cookie', r.ok && r.ctx.res.files[0].req.extra.header.referer === 'https://www.pixiv.net/' && !('cookie' in r.ctx.res.files[0].req.extra.header));
+    check('下载后写入去重库', r.ok && JSON.parse(await r.storage.get('seen'))['149053843'].b === 'direct');
+  }
+
+  console.log('\n[3] 去重：同作品第二次直接跳过');
+  {
+    const storage = makeStorage({ seen: JSON.stringify({ 149053843: { b: 'direct', t: '2026-12-01' } }) });
+    const r = await runResolve({
+      url: 'https://www.pixiv.net/artworks/149053843',
+      settings: {},
+      fetchImpl: router([['/pages', jsonResponse(pagesFor('149053843', 1))]]),
+      storage,
+    });
+    check('抛「已下载过」', !r.ok && /已经下载过/.test(r.error.message), r.ok ? 'ok?' : r.error.message);
+  }
+
+  console.log('\n[4] 去重关闭 + 强制重下 ID');
+  {
+    const storage = makeStorage({ seen: JSON.stringify({ 149053843: { b: 'direct' } }) });
+    const r = await runResolve({
+      url: 'https://www.pixiv.net/artworks/149053843',
+      settings: { forceIds: '149053843, 222' },
+      fetchImpl: router([['/pages', jsonResponse(pagesFor('149053843', 1))], ['/ajax/illust/149053843', jsonResponse(metaFor('149053843', 'x'))]]),
+      storage,
+    });
+    check('强制重下可以继续解析', r.ok, r.error && r.error.message);
+  }
+
+  console.log('\n[5] 收藏夹批量');
+  {
+    const works = [
+      { illustId: '1111', illustTitle: '作品A' },
+      { illustId: '2222', illustTitle: '作品B' },
+      { illustId: '3333', illustTitle: '作品C' },
+    ];
+    const r = await runResolve({
+      url: 'https://www.pixiv.net/users/123/bookmarks/artworks',
+      settings: { batchLimit: 2 },
+      fetchImpl: router([
+        ['/illusts/bookmarks', jsonResponse({ error: false, body: { works, total: 3 } })],
+        ['/ajax/user/123?', jsonResponse({ error: false, body: { name: '测试用户' } })],
+        ['/pages', (target) => jsonResponse(pagesFor((target.match(/(\d+)_p/) || [])[1] || '0', 1))],
+      ]),
+      // 每个作品的 meta 走 fallback：直接按 id 生成
+    });
+    check('解析成功', r.ok, r.error && r.error.message);
+    check('文件夹 = 用户名+的收藏夹', r.ok && r.ctx.res.name === '测试用户_的收藏夹' || (r.ok && r.ctx.res.name === '测试用户的收藏夹'), r.ok && r.ctx.res.name);
+    check('只处理 batchLimit 个作品', r.ok && r.ctx.res.files.length === 2, r.ok && r.ctx.res.files.length);
+    const seenAfter = JSON.parse(await r.storage.get('seen'));
+    check('去重库记录了 2 个收藏作品', Object.keys(seenAfter).length === 2 && seenAfter['1111'].b === 'bookmark', JSON.stringify(seenAfter));
+    check('保存了收藏翻页游标', (await r.storage.get('cursor:bm:123')) !== null);
+  }
+
+  console.log('\n[6] 作者全部作品');
+  {
+    const r = await runResolve({
+      url: 'https://www.pixiv.net/users/999',
+      settings: { batchLimit: 2 },
+      fetchImpl: router([
+        ['/profile/all', jsonResponse({ error: false, body: { illusts: { '2026-12': ['9001', '9002'], '2026-11': ['9003'] } } })],
+        ['/ajax/user/999?', jsonResponse({ error: false, body: { name: '作者君' } })],
+        ['/pages', (target) => jsonResponse(pagesFor('x', 1))],
+        ['/ajax/illust/', (target) => jsonResponse(metaFor('x', 'T'))],
+      ]),
+    });
+    check('解析成功', r.ok, r.error && r.error.message);
+    check('文件夹 = 用户名+的作品', r.ok && r.ctx.res.name === '作者君的作品', r.ok && r.ctx.res.name);
+    check('一次只处理 2 个', r.ok && r.ctx.res.files.length === 2, r.ok && r.ctx.res.files.length);
+    check('进度游标 = 2', (await r.storage.get('cursor:au:999')) === '2', await r.storage.get('cursor:au:999'));
+  }
+
+  console.log('\n[7] 发现');
+  {
+    const r = await runResolve({
+      url: 'https://www.pixiv.net/discovery',
+      settings: { discoveryLimit: 5 },
+      fetchImpl: router([
+        [
+          '/ajax/discovery/artworks',
+          jsonResponse({
+            error: false,
+            body: {
+              recommendedIllusts: [{ illustId: '7771' }, { illustId: '7772' }],
+              thumbnails: { illust: { 7771: { illustTitle: '发现A' } } },
+            },
+          }),
+        ],
+        ['/pages', (target) => jsonResponse(pagesFor('x', 1))],
+        ['/ajax/illust/', (target) => jsonResponse(metaFor('x', 'T'))],
+      ]),
+    });
+    check('解析成功', r.ok, r.error && r.error.message);
+    check('文件夹以 发现_ 开头', r.ok && /^发现_/.test(r.ctx.res.name), r.ok && r.ctx.res.name);
+    check('两个作品都进文件列表', r.ok && r.ctx.res.files.length === 2, r.ok && r.ctx.res.files.length);
+    const seenAfter = JSON.parse(await r.storage.get('seen'));
+    check('发现记录 bucket = discovery', seenAfter['7771'].b === 'discovery');
+  }
+
+  console.log('\n[8] 发现：全都下过了要报清楚');
+  {
+    const storage = makeStorage({ seen: JSON.stringify({ 7771: { b: 'discovery' }, 7772: { b: 'discovery' } }) });
+    const r = await runResolve({
+      url: 'https://www.pixiv.net/discovery',
+      settings: {},
+      fetchImpl: router([
+        ['/ajax/discovery/artworks', jsonResponse({ error: false, body: { recommendedIllusts: [{ illustId: '7771' }, { illustId: '7772' }] } })],
+      ]),
+      storage,
+    });
+    check('提示这批都下过', !r.ok && /都已经下载过/.test(r.error.message), r.ok ? 'ok?' : r.error.message);
+  }
+
+  console.log('\n[9] 发现条数上限被压到 30');
+  {
+    let requested = '';
+    const r = await runResolve({
+      url: 'https://www.pixiv.net/discovery',
+      settings: { discoveryLimit: 999, batchLimit: 1 },
+      fetchImpl: (target) => {
+        if (target.indexOf('/ajax/discovery/artworks') >= 0) {
+          requested = target;
+          return jsonResponse({ error: false, body: { recommendedIllusts: [{ illustId: '8881' }] } });
+        }
+        if (target.indexOf('/pages') >= 0) return jsonResponse(pagesFor('x', 1));
+        return jsonResponse(metaFor('x', 'T'));
+      },
+    });
+    check('limit 被压到 30', requested.indexOf('limit=30') >= 0, requested);
+    check('解析成功', r.ok, r.error && r.error.message);
+  }
+
+  console.log('\n[10] 备份');
+  {
+    const storage = makeStorage({
+      seen: JSON.stringify({
+        1111: { b: 'bookmark', t: '2026-12-01' },
+        2222: { b: 'discovery', t: '2026-12-02' },
+        3333: { b: 'direct', t: '2026-12-03' },
+      }),
+    });
+    const r = await runResolve({
+      url: 'https://www.pixiv.net/pixiv-dl/backup',
+      settings: { cookie: 'PHPSESSID=secret', backupDirs: '发现' },
+      fetchImpl: () => textResponse('nope', 404),
+      storage,
+    });
+    check('备份成功', r.ok, r.error && r.error.message);
+    check('只生成一个文件、没有文件夹', r.ok && r.ctx.res.name === '' && r.ctx.res.files.length === 1, r.ok && JSON.stringify(r.ctx.res.name));
+    check('文件名是 .json', r.ok && /\.json$/.test(r.ctx.res.files[0].name), r.ok && r.ctx.res.files[0].name);
+    const payload = JSON.parse(r.blobs[0].text);
+    check('只含「发现」目录的记录', Object.keys(payload.seen).length === 1 && payload.seen['2222'], JSON.stringify(Object.keys(payload.seen)));
+    check('Cookie 被打码', /已隐藏/.test(payload.settings.cookie), payload.settings.cookie);
+  }
+
+  console.log('\n[11] 恢复：粘贴备份 JSON 自动识别');
+  {
+    const storage = makeStorage();
+    const backup = JSON.stringify({ format: 'gopeed-pixiv-backup', seen: { 5555: { b: 'bookmark' }, 6666: { b: 'direct' } } });
+    const r = await runResolve({
+      url: 'https://www.pixiv.net/artworks/149053843',
+      settings: { restoreData: backup },
+      fetchImpl: router([['/pages', jsonResponse(pagesFor('149053843', 1))], ['/ajax/illust/149053843', jsonResponse(metaFor('149053843', 't'))]]),
+      storage,
+    });
+    check('解析照常成功', r.ok, r.error && r.error.message);
+    const seen = JSON.parse(await storage.get('seen'));
+    check('备份里的 ID 全部导入', !!seen['5555'] && !!seen['6666'] && !!seen['149053843'], JSON.stringify(Object.keys(seen)));
+    check('记录了恢复签名，不会反复导入', (await storage.get('restoreSig')) !== null);
+  }
+
+  console.log('\n[12] 恢复：粘贴纯 ID 列表');
+  {
+    const storage = makeStorage();
+    const r = await runResolve({
+      url: 'https://www.pixiv.net/artworks/149053843',
+      settings: { restoreData: '123456, 234567 345678' },
+      fetchImpl: router([['/pages', jsonResponse(pagesFor('149053843', 1))], ['/ajax/illust/149053843', jsonResponse(metaFor('149053843', 't'))]]),
+      storage,
+    });
+    const seen = JSON.parse(await storage.get('seen'));
+    check('三个 ID 都导入', !!seen['123456'] && !!seen['234567'] && !!seen['345678'], JSON.stringify(Object.keys(seen)));
+    check('解析成功', r.ok, r.error && r.error.message);
+  }
+
+  console.log('\n[13] 设置里手工加「已下载 ID」');
+  {
+    const r = await runResolve({
+      url: 'https://www.pixiv.net/artworks/149053843',
+      settings: { dedupIds: '149053843' },
+      fetchImpl: router([['/pages', jsonResponse(pagesFor('149053843', 1))]]),
+    });
+    check('手工列入的 ID 也会跳过', !r.ok && /已经下载过/.test(r.error.message), r.ok ? 'ok?' : r.error.message);
+  }
+
+  console.log('\n[14] 收藏夹 batchLimit=1：文件夹变成 标题_ID（可以拼出三层目录）');
+  {
+    const r = await runResolve({
+      url: 'https://www.pixiv.net/users/123/bookmarks/artworks',
+      settings: { batchLimit: 1 },
+      fetchImpl: router([
+        ['/illusts/bookmarks', jsonResponse({ error: false, body: { works: [{ illustId: '1111', illustTitle: '作品A' }], total: 5 } })],
+        ['/ajax/user/123?', jsonResponse({ error: false, body: { name: '测试用户' } })],
+        ['/pages', jsonResponse(pagesFor('1111', 3))],
+        ['/ajax/illust/', jsonResponse(metaFor('x', 'T'))],
+      ]),
+    });
+    check('文件夹 = 标题_ID', r.ok && r.ctx.res.name === '作品A_1111', r.ok && r.ctx.res.name);
+    check('文件是 3 张', r.ok && r.ctx.res.files.length === 3, r.ok && r.ctx.res.files.length);
+  }
+
+  console.log('\n结果：' + pass + ' 通过 / ' + fail + ' 失败\n');
+  process.exit(fail ? 1 : 0);
+})();
