@@ -1,0 +1,116 @@
+{
+  "name": "pixiv-downloader",
+  "author": "AWA650-creator",
+  "title": "Pixiv 原图下载（收藏·作者·发现·去重）",
+  "description": "解析 pixiv 作品页链接下载全部原图；支持用 Cookie 批量下载收藏夹、下载作者全部作品、抓「发现」推荐，并自动记录已下载 ID 避免重复下载，可备份与恢复。2.1.1 修正分级设置被空格干扰、发现失败原因不明确等问题。",
+  "icon": "icons/pixiv.png",
+  "version": "2.1.1",
+  "homepage": "https://github.com/AWA650-creator/gopeed-extension-pixiv",
+  "repository": {
+    "url": "https://github.com/AWA650-creator/gopeed-extension-pixiv",
+    "directory": "versions/v2.1.1"
+  },
+  "scripts": [
+    {
+      "event": "onResolve",
+      "match": {
+        "urls": [
+          "*://*.pixiv.net/*artworks/*",
+          "*://pixiv.net/*artworks/*",
+          "*://*.pixiv.net/i/*",
+          "*://pixiv.net/i/*",
+          "*://*.pixiv.net/users/*",
+          "*://pixiv.net/users/*",
+          "*://*.pixiv.net/discovery*",
+          "*://pixiv.net/discovery*",
+          "*://*.pixiv.net/member_illust.php",
+          "*://pixiv.net/member_illust.php",
+          "*://*.pixiv.net/member.php",
+          "*://pixiv.net/member.php",
+          "*://*.pixiv.net/pixiv-dl/*",
+          "*://pixiv.net/pixiv-dl/*"
+        ]
+      },
+      "entry": "index.js"
+    }
+  ],
+  "settings": [
+    {
+      "name": "cookie",
+      "title": "Cookie（强烈建议填，R-18 / 收藏夹 / 发现都要它）",
+      "description": "登录 pixiv 后，从浏览器 Cookie-Editor 里复制 www.pixiv.net 的整行 cookie 粘贴到这里，最关键的是 PHPSESSID=... 那一段。留空只能下载公开作品，收藏夹和发现会失败。",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "name": "userAgent",
+      "title": "User-Agent（可选）",
+      "description": "留空使用内置的 Chrome UA。若 pixiv 频繁拒绝请求，可以换成你自己浏览器的 UA。",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "name": "withTitle",
+      "title": "文件夹 / 文件名带作品标题",
+      "description": "开启：作品文件夹叫「标题_ID」，文件叫「ID_p页数_标题.jpg」。关闭：只用 ID 命名。",
+      "type": "boolean",
+      "value": true
+    },
+    {
+      "name": "discoveryLimit",
+      "title": "抓「发现」单次条数（1-30）",
+      "description": "每建一次「发现」任务，向 pixiv 要多少个推荐作品。1-30，写更大也会压到 30。按作品个数算，不是按图片张数算。实际拿到几个由 pixiv 决定，有时一批只给几个。",
+      "type": "number",
+      "value": 20
+    },
+    {
+      "name": "batchLimit",
+      "title": "收藏夹 / 作者 单次处理作品数（1-30）",
+      "description": "一次任务最多下载多少个作品。Gopeed 单次解析大约 60 秒就超时，所以建议 10 左右；没下完的会自动记住进度，下次建同样的链接任务会接着下。",
+      "type": "number",
+      "value": 10
+    },
+    {
+      "name": "discoveryMode",
+      "title": "「发现」内容分级",
+      "description": "填 all（全部，需要 Cookie）/ safe（仅正常内容，可匿名）/ r18（仅 R-18）。大小写随便写，前后空格会被忽略。选 r18 还需要在 pixiv 网页「设置 → 浏览限制」里把 R-18 打开，否则接口会返回空列表。",
+      "type": "string",
+      "value": "all"
+    },
+    {
+      "name": "dedupEnabled",
+      "title": "避免重复下载",
+      "description": "开启后，下载过的作品 ID 会被记住，下次遇到同一个作品直接跳过。关闭则每次都重新下载。",
+      "type": "boolean",
+      "value": true
+    },
+    {
+      "name": "dedupIds",
+      "title": "已下载 ID（可手工编辑/追加）",
+      "description": "这里写的 ID 会被当成「已经下载过」，遇到就跳过。用逗号、空格或换行分开。正常情况下这里不用填，插件自己会记；只有你想手动标记某些作品时才写。",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "name": "forceIds",
+      "title": "强制重下 ID（可编辑）",
+      "description": "想把某些作品重新下一遍，就把它们的 ID 写在这里，用逗号、空格或换行分开。这里的 ID 会无视「避免重复下载」。",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "name": "backupDirs",
+      "title": "备份包含哪些目录的记录",
+      "description": "填「全部」，或从 指定下载 / 用户收藏 / 作者作品 / 发现 里挑一个或几个（用逗号分隔），只备份这些目录对应的已下载记录。",
+      "type": "string",
+      "value": "全部"
+    },
+    {
+      "name": "restoreData",
+      "title": "恢复：粘贴备份内容或 ID 列表",
+      "description": "把备份 .json 用文本编辑器打开、复制全部内容粘贴到这里；也可以直接粘贴一串作品 ID。插件会自动识别是备份 JSON 还是 ID 列表，并在下次任务开始时导入去重库。导入过就不会重复导入。",
+      "type": "string",
+      "value": ""
+    }
+  ]
+}
